@@ -3,13 +3,13 @@ Daddy's Home  -  clap clap + frase  ->  setup di lavoro automatico.
 
 clap clap + "Daddy's home":
   1. Spotify: Highway to Hell (AC/DC), a schermo intero  <- parte per prima
-  2. Il PC risponde "Welcome home, daddy"
+  2. Il PC risponde "Welcome home, boss" (voce naturale Ava)
   3. Chrome: una finestra in split view nativa, Gemini a sinistra e Claude a destra
   4. Windows Terminal (schermo intero) con Claude Code
   5. Spotify ridotto a icona, la musica continua
 
 clap clap + "Daddy's leaving":
-  musica in pausa, il PC saluta e chiude Chrome e il terminale aperti da "Daddy's home".
+  musica in pausa, il PC dice "See you later, boss" e chiude Chrome e il terminale aperti da "Daddy's home".
 
 Uso:
   pythonw daddys_home.py --tray     # icona vicino all'orologio, ascolta in background
@@ -49,7 +49,9 @@ RIGHT_TAB_HINTS = ["Claude", "claude.ai"]    # come riconoscere la scheda di des
 CHROME = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
 TERMINAL_DIR = str(Path.home() / "claude")   # non la home: lì Claude chiede la fiducia ogni volta
 
-VOICE = "David"                              # voci inglesi installate: David, Zira, Mark
+NEURAL_VOICE = "en-US-AvaNeural"             # voce naturale (Edge); altre: en-US-AndrewNeural, en-GB-RyanNeural...
+VOICES_DIR = HERE / "voices"                 # frasi già generate (MP3)
+VOICE = "David"                              # riserva se la voce naturale non si può generare
 GREETING = "Welcome home, boss."
 GOODBYE = "See you later, boss."
 
@@ -176,8 +178,48 @@ def clean_env():
             if not k.upper().startswith(("CLAUDE", "ANTHROPIC")) and k.upper() != "NO_COLOR"}
 
 
+def voice_file(text):
+    """MP3 della frase con la voce neurale. Generato una volta sola (serve internet
+    solo in quel momento) e poi riusato; il nome dipende da voce + testo, così se
+    li cambi il file si rigenera da solo."""
+    import hashlib
+    key = hashlib.sha1(f"{NEURAL_VOICE}|{text}".encode()).hexdigest()[:10]
+    path = VOICES_DIR / f"{NEURAL_VOICE}-{key}.mp3"
+    if not path.exists():
+        import asyncio
+        import edge_tts
+        VOICES_DIR.mkdir(exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        asyncio.run(edge_tts.Communicate(text, NEURAL_VOICE).save(str(tmp)))
+        tmp.replace(path)
+    return path
+
+
+def play_mp3(path):
+    """Riproduce un MP3 con il lettore multimediale di Windows (MCI), aspettando la fine."""
+    winmm = ctypes.windll.winmm
+    alias = f"dh{threading.get_ident()}"
+    winmm.mciSendStringW(f'open "{path}" type mpegvideo alias {alias}', None, 0, None)
+    winmm.mciSendStringW(f"play {alias} wait", None, 0, None)
+    winmm.mciSendStringW(f"close {alias}", None, 0, None)
+
+
 def say(text):
-    """Sintesi vocale di Windows, in background (non blocca il resto)."""
+    """Dice la frase in background (non blocca il resto): voce neurale se
+    possibile, altrimenti la voce di Windows."""
+    def run():
+        try:
+            play_mp3(voice_file(text))
+        except Exception as e:
+            print(f"   (voce neurale non disponibile: {e!r}; uso {VOICE})")
+            say_windows(text)
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    return t
+
+
+def say_windows(text):
+    """Sintesi vocale di Windows (voci classiche: David, Zira, Mark)."""
     subprocess.Popen(["powershell.exe", "-NoProfile", "-NonInteractive",
                       "-ExecutionPolicy", "Bypass", "-File", str(HERE / "speak.ps1"),
                       "-Voice", VOICE, "-Text", text],
@@ -278,8 +320,7 @@ def daddys_home(speak=True):
     music = threading.Thread(target=start_music, daemon=True)
     music.start()           # la musica parte per prima...
     time.sleep(1.5)         # ...e il resto si carica sotto
-    if speak:
-        say(GREETING)
+    voice = say(GREETING) if speak else None
     chrome = open_split_view()
     terminal = open_claude_terminal()
     save_state(chrome=chrome, terminal=terminal)
@@ -288,6 +329,8 @@ def daddys_home(speak=True):
     h, _ = spotify_window()
     if h:
         user32.ShowWindow(h, SW_MINIMIZE)   # la musica continua in sottofondo
+    if voice:
+        voice.join(timeout=10)
     print("✅ Pronto.\n")
 
 
@@ -297,8 +340,7 @@ def daddys_leaving(speak=True):
     if t and not t.startswith("Spotify"):      # sta suonando qualcosa
         press_media_play()
         print("⏸  musica in pausa")
-    if speak:
-        say(GOODBYE)
+    voice = say(GOODBYE) if speak else None
     windows = load_state()
     for name in ("chrome", "terminal"):
         h = windows.get(name)
@@ -308,6 +350,8 @@ def daddys_leaving(speak=True):
     if not windows:
         print("   (nessuna finestra di Daddy's home da chiudere)")
     STATE_FILE.unlink(missing_ok=True)
+    if voice:
+        voice.join(timeout=10)              # non tagliare il saluto
     print("✅ Ciao.\n")
 
 # --------------------------------------------------------------- LISTENER ---
