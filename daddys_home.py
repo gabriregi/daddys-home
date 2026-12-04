@@ -45,7 +45,7 @@ SPOTIFY_URI = "spotify:track:2zYzyRzz6pRmhPzyfMEC8s"  # AC/DC - Highway to Hell
 SONG_TITLE_HINT = "Highway to Hell"
 LEFT_URL = "https://gemini.google.com/app"   # split view: sinistra
 RIGHT_URL = "https://claude.ai/new"          # split view: destra
-RIGHT_TAB_HINT = "Claude"                    # testo nel titolo della scheda di destra
+RIGHT_TAB_HINTS = ["Claude", "claude.ai"]    # come riconoscere la scheda di destra
 CHROME = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
 TERMINAL_DIR = str(Path.home() / "claude")   # non la home: lì Claude chiede la fiducia ogni volta
 
@@ -247,10 +247,16 @@ def open_split_view():
             print("   (pulsante split view non trovato)")
             return hwnd
         btn.GetInvokePattern().Invoke()
-        item = win.ListItemControl(searchDepth=14,
-                                   Compare=lambda c, d: RIGHT_TAB_HINT in c.Name)
-        if not item.Exists(maxSearchSeconds=8):
-            print("   (scheda di Claude non trovata nella scelta)")
+        # Nella lista "Choose a tab" la voce contiene titolo e indirizzo; mentre la
+        # pagina carica il titolo può non essere ancora "Claude", l'indirizzo sì.
+        hints = [h.lower() for h in RIGHT_TAB_HINTS]
+        item = win.ListItemControl(
+            searchDepth=14,
+            Compare=lambda c, d: any(h in c.Name.lower() for h in hints))
+        if not item.Exists(maxSearchSeconds=15):
+            names = [c.Name for c, _ in auto.WalkControl(win, maxDepth=14)
+                     if c.ControlTypeName == "ListItemControl"]
+            print(f"   (scheda di Claude non trovata nella scelta; voci viste: {names})")
             return hwnd
         item.GetInvokePattern().Invoke()
     except Exception as e:
