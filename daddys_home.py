@@ -49,9 +49,9 @@ RIGHT_TAB_HINTS = ["Claude", "claude.ai"]    # come riconoscere la scheda di des
 CHROME = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
 TERMINAL_DIR = str(Path.home() / "claude")   # non la home: lì Claude chiede la fiducia ogni volta
 
-VOICE = "Microsoft David Desktop"            # voce inglese installata (alternativa: Zira)
-GREETING = "Welcome home, daddy."
-GOODBYE = "See you later, daddy."
+VOICE = "David"                              # voci inglesi installate: David, Zira, Mark
+GREETING = "Welcome home, boss."
+GOODBYE = "See you later, boss."
 
 SAMPLE_RATE = 16000
 BLOCK = 320                 # 20 ms per blocco
@@ -178,13 +178,9 @@ def clean_env():
 
 def say(text):
     """Sintesi vocale di Windows, in background (non blocca il resto)."""
-    text = text.replace("'", "''")
-    voice = VOICE.replace("'", "''")
-    script = ("Add-Type -AssemblyName System.Speech; "
-              "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-              f"try {{ $s.SelectVoice('{voice}') }} catch {{}}; "
-              f"$s.Speak('{text}')")
-    subprocess.Popen(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+    subprocess.Popen(["powershell.exe", "-NoProfile", "-NonInteractive",
+                      "-ExecutionPolicy", "Bypass", "-File", str(HERE / "speak.ps1"),
+                      "-Voice", VOICE, "-Text", text],
                      creationflags=CREATE_NO_WINDOW)
 
 # ------------------------------------------------------------ SESSION STATE ---
