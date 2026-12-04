@@ -1,15 +1,23 @@
 """
-Daddy's Home  -  clap clap + "Daddy's home"  ->  setup di lavoro automatico.
+Daddy's Home  -  clap clap + frase  ->  setup di lavoro automatico.
 
-Sequenza:
-  1. Spotify: Highway to Hell (AC/DC)  <- parte per prima, come sottofondo
-  2. Chrome: una finestra in split view nativa, Gemini a sinistra e Claude a destra
-  3. Windows Terminal con Claude Code
+clap clap + "Daddy's home":
+  1. Spotify: Highway to Hell (AC/DC), a schermo intero  <- parte per prima
+  2. Il PC risponde "Welcome home, daddy"
+  3. Chrome: una finestra in split view nativa, Gemini a sinistra e Claude a destra
+  4. Windows Terminal (schermo intero) con Claude Code
+  5. Spotify ridotto a icona, la musica continua
+
+clap clap + "Daddy's leaving":
+  musica in pausa, il PC saluta e chiude Chrome e il terminale aperti da "Daddy's home".
 
 Uso:
-  python daddys_home.py            # resta in ascolto
-  python daddys_home.py --debug    # stampa i livelli audio (per tarare la soglia)
-  python daddys_home.py --test     # lancia subito la sequenza, senza ascoltare
+  pythonw daddys_home.py --tray     # icona vicino all'orologio, ascolta in background
+  python daddys_home.py             # ascolta nel terminale (Ctrl+C per uscire)
+  python daddys_home.py --debug     # come sopra + livelli audio e parole sentite
+  python daddys_home.py --test      # lancia subito "Daddy's home", senza ascoltare
+  python daddys_home.py --leave     # lancia subito "Daddy's leaving"
+  python daddys_home.py --install-shortcut   # crea l'icona "Daddy's Home" sul desktop
 """
 
 import ctypes
@@ -29,6 +37,9 @@ import sounddevice as sd
 # ----------------------------------------------------------------- CONFIG ---
 HERE = Path(__file__).resolve().parent
 MODEL_DIR = HERE / "model"
+STATE_FILE = HERE / "state.json"      # finestre aperte da "Daddy's home"
+LOG_FILE = HERE / "daddys_home.log"   # output in modalità --tray
+ICON_FILE = HERE / "icon.ico"
 
 SPOTIFY_URI = "spotify:track:2zYzyRzz6pRmhPzyfMEC8s"  # AC/DC - Highway to Hell
 SONG_TITLE_HINT = "Highway to Hell"
@@ -38,14 +49,18 @@ RIGHT_TAB_HINT = "Claude"                    # testo nel titolo della scheda di 
 CHROME = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
 TERMINAL_DIR = str(Path.home() / "claude")   # non la home: lì Claude chiede la fiducia ogni volta
 
+VOICE = "Microsoft David Desktop"            # voce inglese installata (alternativa: Zira)
+GREETING = "Welcome home, daddy."
+GOODBYE = "See you later, daddy."
+
 SAMPLE_RATE = 16000
 BLOCK = 320                 # 20 ms per blocco
 CLAP_THRESHOLD = 0.30       # picco minimo (0..1) per contare come battito
 CLAP_OVER_NOISE = 6.0       # il picco deve superare il rumore di fondo di N volte
 CLAP_REFRACTORY = 0.12      # s: ignora l'eco subito dopo un battito
 DOUBLE_MIN, DOUBLE_MAX = 0.15, 0.9   # s tra il primo e il secondo battito
-LISTEN_SECONDS = 5.0        # finestra per dire "Daddy's home" dopo il clap clap
-COOLDOWN = 20.0             # s di pausa dopo l'attivazione
+LISTEN_SECONDS = 5.0        # finestra per dire la frase dopo il clap clap
+COOLDOWN = 20.0             # s di pausa dopo un'attivazione
 
 # ---------------------------------------------------------- WINDOWS UTILS ---
 user32 = ctypes.windll.user32
@@ -59,6 +74,9 @@ VK_MEDIA_PLAY_PAUSE = 0xB3
 KEYEVENTF_KEYUP = 0x2
 SW_MAXIMIZE = 3
 SW_MINIMIZE = 6
+WM_CLOSE = 0x0010
+CREATE_NO_WINDOW = 0x08000000
+TERMINAL_CLASS = "CASCADIA_HOSTING_WINDOW_CLASS"
 ENUM_PROC = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
 
 
@@ -107,13 +125,37 @@ def chrome_windows():
             if c == "Chrome_WidgetWin_1" and _process_name(h) == "chrome.exe"}
 
 
+def terminal_windows():
+    return {h for h, t, c in visible_windows() if c == TERMINAL_CLASS}
+
+
+def wait_new_window(list_fn, before, timeout=10):
+    end = time.time() + timeout
+    while time.time() < end:
+        new = list_fn() - before
+        if new:
+            return new.pop()
+        time.sleep(0.2)
+    return None
+
+
 def spotify_window():
     """(hwnd, titolo) della finestra principale di Spotify, oppure (None, None).
-    In pausa il titolo è 'Spotify Premium/Free', mentre suona è 'Artista - Brano'."""
-    for h, t, c in visible_windows():
-        if _process_name(h) == "spotify.exe":
-            return h, t
-    return None, None
+    In pausa il titolo è 'Spotify Premium/Free', mentre suona è 'Artista - Brano'.
+    Cerca anche tra le finestre ridotte a icona o nascoste."""
+    found = []
+
+    def cb(hwnd, _):
+        if user32.GetWindowTextLengthW(hwnd) and _process_name(hwnd) == "spotify.exe" \
+                and _window_class(hwnd) == "Chrome_WidgetWin_1":
+            found.append((not user32.IsWindowVisible(hwnd), hwnd, _window_title(hwnd)))
+        return True
+
+    user32.EnumWindows(ENUM_PROC(cb), 0)
+    if not found:
+        return None, None
+    found.sort()                     # prima le finestre visibili
+    return found[0][1], found[0][2]
 
 
 def spotify_title():
@@ -134,17 +176,31 @@ def clean_env():
             if not k.upper().startswith(("CLAUDE", "ANTHROPIC")) and k.upper() != "NO_COLOR"}
 
 
-def open_chrome_window(urls, timeout=10):
-    """Apre una nuova finestra con le schede indicate (la prima è attiva)."""
-    before = chrome_windows()
-    subprocess.Popen([CHROME, "--new-window", *urls], env=clean_env())
-    end = time.time() + timeout
-    while time.time() < end:
-        new = chrome_windows() - before
-        if new:
-            return new.pop()
-        time.sleep(0.2)
-    return None
+def say(text):
+    """Sintesi vocale di Windows, in background (non blocca il resto)."""
+    text = text.replace("'", "''")
+    voice = VOICE.replace("'", "''")
+    script = ("Add-Type -AssemblyName System.Speech; "
+              "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+              f"try {{ $s.SelectVoice('{voice}') }} catch {{}}; "
+              f"$s.Speak('{text}')")
+    subprocess.Popen(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                     creationflags=CREATE_NO_WINDOW)
+
+# ------------------------------------------------------------ SESSION STATE ---
+def save_state(**windows):
+    STATE_FILE.write_text(json.dumps({k: v for k, v in windows.items() if v}))
+
+
+def load_state():
+    """Finestre aperte da "Daddy's home" e ancora esistenti."""
+    try:
+        data = json.loads(STATE_FILE.read_text())
+    except Exception:
+        return {}
+    expected = {"chrome": "Chrome_WidgetWin_1", "terminal": TERMINAL_CLASS}
+    return {k: h for k, h in data.items()
+            if k in expected and user32.IsWindow(h) and _window_class(h) == expected[k]}
 
 # ---------------------------------------------------------------- ACTIONS ---
 def start_music():
@@ -154,7 +210,7 @@ def start_music():
     start, pressed, maximized = time.time(), False, False
     while time.time() - start < 12:
         h, t = spotify_window()
-        if h and not maximized:
+        if h and not maximized and user32.IsWindowVisible(h):
             user32.ShowWindow(h, SW_MAXIMIZE)
             maximized = True
         if t and SONG_TITLE_HINT.lower() in t.lower():
@@ -172,49 +228,59 @@ def open_split_view():
 
     Il pulsante "Open tab in split view" mette la scheda attiva (Gemini) a
     sinistra e a destra mostra "Choose a tab": lì scegliamo la scheda di Claude.
+    Restituisce l'handle della finestra.
     """
     print("🌐 Chrome split view: Gemini | Claude")
     import uiautomation as auto
 
-    hwnd = open_chrome_window([LEFT_URL, RIGHT_URL])
+    before = chrome_windows()
+    subprocess.Popen([CHROME, "--new-window", LEFT_URL, RIGHT_URL], env=clean_env())
+    hwnd = wait_new_window(chrome_windows, before)
     if not hwnd:
         print("   (finestra di Chrome non trovata)")
-        return
+        return None
     user32.ShowWindow(hwnd, SW_MAXIMIZE)
     win = auto.ControlFromHandle(hwnd)
     try:
         btn = win.ButtonControl(Name="Open tab in split view", searchDepth=12)
         if not btn.Exists(maxSearchSeconds=8):
             print("   (pulsante split view non trovato)")
-            return
+            return hwnd
         btn.GetInvokePattern().Invoke()
         item = win.ListItemControl(searchDepth=14,
                                    Compare=lambda c, d: RIGHT_TAB_HINT in c.Name)
         if not item.Exists(maxSearchSeconds=8):
             print("   (scheda di Claude non trovata nella scelta)")
-            return
+            return hwnd
         item.GetInvokePattern().Invoke()
     except Exception as e:
         print(f"   (split view non riuscita: {e})")
+    return hwnd
 
 
 def open_claude_terminal():
     """Come quando lo apri a mano: scheda Windows PowerShell che carica il profilo,
-    così `claude` è la funzione del profilo che apre anche il pannello side-stats."""
+    così `claude` è la funzione del profilo che apre anche il pannello side-stats.
+    Restituisce l'handle della finestra."""
     print("💻 Claude Code nel terminale")
+    before = terminal_windows()
     subprocess.Popen(["wt.exe", "-w", "new", "--maximized", "-p", "Windows PowerShell",
                       "-d", TERMINAL_DIR,
                       "powershell.exe", "-NoLogo", "-NoExit", "-Command", "claude"],
                      env=clean_env())
+    return wait_new_window(terminal_windows, before)
 
 
-def daddys_home():
+def daddys_home(speak=True):
     print("\n🔥 DADDY'S HOME 🔥")
     music = threading.Thread(target=start_music, daemon=True)
     music.start()           # la musica parte per prima...
     time.sleep(1.5)         # ...e il resto si carica sotto
-    open_split_view()
-    open_claude_terminal()
+    if speak:
+        say(GREETING)
+    chrome = open_split_view()
+    terminal = open_claude_terminal()
+    save_state(chrome=chrome, terminal=terminal)
     music.join(timeout=15)
     time.sleep(2)           # lascia comparire il terminale
     h, _ = spotify_window()
@@ -222,17 +288,41 @@ def daddys_home():
         user32.ShowWindow(h, SW_MINIMIZE)   # la musica continua in sottofondo
     print("✅ Pronto.\n")
 
+
+def daddys_leaving(speak=True):
+    print("\n👋 DADDY'S LEAVING")
+    t = spotify_title()
+    if t and not t.startswith("Spotify"):      # sta suonando qualcosa
+        press_media_play()
+        print("⏸  musica in pausa")
+    if speak:
+        say(GOODBYE)
+    windows = load_state()
+    for name in ("chrome", "terminal"):
+        h = windows.get(name)
+        if h:
+            user32.PostMessageW(h, WM_CLOSE, 0, 0)
+            print(f"✖  chiuso {name}")
+    if not windows:
+        print("   (nessuna finestra di Daddy's home da chiudere)")
+    STATE_FILE.unlink(missing_ok=True)
+    print("✅ Ciao.\n")
+
 # --------------------------------------------------------------- LISTENER ---
-def listen(debug=False):
+def listen(debug=False, stop=None, on_status=None):
+    """Ascolta il microfono finché `stop` (threading.Event) non viene impostato."""
     from vosk import Model, KaldiRecognizer, SetLogLevel
     SetLogLevel(-1)
     model = Model(str(MODEL_DIR))
     grammar = json.dumps(["daddy's home", "daddy is home", "daddy home",
-                          "daddy", "home", "[unk]"])
+                          "daddy's leaving", "daddy is leaving", "daddy leaving",
+                          "daddy", "home", "leaving", "[unk]"])
+    stop = stop or threading.Event()
+    status = on_status or (lambda msg: None)
 
     audio_q = queue.Queue()
 
-    def callback(indata, frames, t, status):
+    def callback(indata, frames, t, st):
         audio_q.put(indata[:, 0].copy())
 
     noise = 0.01
@@ -243,11 +333,15 @@ def listen(debug=False):
     rec = None
     last_debug = 0.0
 
-    print("👂 In ascolto: fai clap clap e poi di' \"Daddy's home\"  (Ctrl+C per uscire)")
+    print("👂 In ascolto: clap clap + \"Daddy's home\" oppure \"Daddy's leaving\"")
+    status("In ascolto")
     with sd.InputStream(samplerate=SAMPLE_RATE, blocksize=BLOCK, channels=1,
                         dtype="int16", callback=callback):
-        while True:
-            block = audio_q.get()
+        while not stop.is_set():
+            try:
+                block = audio_q.get(timeout=0.5)
+            except queue.Empty:
+                continue
             now = time.time()
             if now < cooldown_until:
                 continue
@@ -260,14 +354,24 @@ def listen(debug=False):
                     text = json.loads(rec.PartialResult()).get("partial", "")
                 if debug and text:
                     print(f"   sentito: {text!r}")
+                action = None
                 if "daddy" in text and "home" in text:
+                    action = daddys_home
+                elif "daddy" in text and "leaving" in text:
+                    action = daddys_leaving
+                if action:
                     rec = None
-                    daddys_home()
+                    status("In esecuzione...")
+                    action()
                     cooldown_until = time.time() + COOLDOWN
+                    with audio_q.mutex:
+                        audio_q.queue.clear()
                     print("👂 Di nuovo in ascolto...")
+                    status("In ascolto")
                 elif now > listen_until:
                     print("   ...niente frase, torno ad aspettare il clap clap")
                     rec = None
+                    status("In ascolto")
                 continue
 
             # --- fase 1: rilevamento del doppio battito --------------------
@@ -287,6 +391,7 @@ def listen(debug=False):
                 last_clap = now
                 if first_clap and DOUBLE_MIN <= now - first_clap <= DOUBLE_MAX:
                     print("👏👏 clap clap! Dimmi la frase...")
+                    status("Clap clap! Dimmi la frase...")
                     first_clap = None
                     rec = KaldiRecognizer(model, SAMPLE_RATE, grammar)
                     listen_until = now + LISTEN_SECONDS
@@ -297,11 +402,106 @@ def listen(debug=False):
             elif first_clap and now - first_clap > DOUBLE_MAX:
                 first_clap = None
 
+# ------------------------------------------------------------------- TRAY ---
+def make_icon_image(size=64):
+    """Fulmine arancione su sfondo scuro."""
+    from PIL import Image, ImageDraw
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    s = size / 64
+    d.rounded_rectangle([2 * s, 2 * s, 62 * s, 62 * s], radius=14 * s, fill=(24, 24, 27, 255))
+    bolt = [(36, 6), (14, 36), (29, 36), (24, 58), (50, 26), (34, 26), (40, 6)]
+    d.polygon([(x * s, y * s) for x, y in bolt], fill=(255, 140, 26, 255))
+    return img
+
+
+def ensure_icon_file():
+    if not ICON_FILE.exists():
+        make_icon_image(256).save(ICON_FILE, sizes=[(16, 16), (32, 32), (48, 48), (256, 256)])
+    return ICON_FILE
+
+
+def single_instance():
+    """True se nessun altro ascoltatore è attivo (il microfono serve a uno solo)."""
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateMutexW.restype = wt.HANDLE
+    global _MUTEX                           # resta aperto finché il processo vive
+    _MUTEX = k32.CreateMutexW(None, False, "Local\\DaddysHomeListener")
+    return ctypes.get_last_error() != 183   # ERROR_ALREADY_EXISTS
+
+
+def run_tray():
+    import pystray
+
+    stop = threading.Event()
+    icon = pystray.Icon("daddys_home", make_icon_image(), "Daddy's Home")
+
+    def set_status(msg):
+        icon.title = f"Daddy's Home - {msg}"
+
+    def run_bg(fn):
+        return lambda *_: threading.Thread(target=fn, daemon=True).start()
+
+    def listener():
+        try:
+            listen(stop=stop, on_status=set_status)
+        except Exception as e:
+            print(f"Errore nell'ascolto: {e!r}")
+            set_status(f"errore: {e}")
+
+    def quit_app(*_):
+        stop.set()
+        icon.stop()
+
+    icon.menu = pystray.Menu(
+        pystray.MenuItem("Daddy's home (avvia ora)", run_bg(daddys_home), default=True),
+        pystray.MenuItem("Daddy's leaving (chiudi tutto)", run_bg(daddys_leaving)),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Apri log", lambda *_: os.startfile(LOG_FILE)),
+        pystray.MenuItem("Esci", quit_app),
+    )
+    threading.Thread(target=listener, daemon=True).start()
+    icon.run()
+
+
+def install_shortcut():
+    """Crea l'icona "Daddy's Home" sul desktop (avvio in background con icona nella barra)."""
+    pythonw = Path(sys.executable).with_name("pythonw.exe")
+    icon = ensure_icon_file()
+    ps = ("$d = [Environment]::GetFolderPath('Desktop'); "
+          "$s = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $d \"Daddy's Home.lnk\")); "
+          f"$s.TargetPath = '{pythonw}'; "
+          f"$s.Arguments = '\"{Path(__file__).resolve()}\" --tray'; "
+          f"$s.WorkingDirectory = '{HERE}'; "
+          f"$s.IconLocation = '{icon}'; "
+          "$s.Description = 'Clap clap + Daddy''s home'; "
+          "$s.Save(); $s.FullName")
+    out = subprocess.run(["powershell.exe", "-NoProfile", "-Command", ps],
+                         capture_output=True, text=True)
+    print(out.stdout.strip() or out.stderr.strip())
+
 
 if __name__ == "__main__":
-    sys.stdout.reconfigure(encoding="utf-8")
+    if "--tray" in sys.argv:
+        # pythonw non ha console: tutto l'output va nel file di log
+        sys.stdout = sys.stderr = open(LOG_FILE, "a", encoding="utf-8", buffering=1)
+        print(f"\n===== avvio {time.strftime('%Y-%m-%d %H:%M:%S')} =====")
+    else:
+        sys.stdout.reconfigure(encoding="utf-8")
+
     if "--test" in sys.argv:
         daddys_home()
+    elif "--leave" in sys.argv:
+        daddys_leaving()
+    elif "--install-shortcut" in sys.argv:
+        install_shortcut()
+    elif not single_instance():
+        print("Daddy's Home è già in ascolto (icona vicino all'orologio).")
+        if "--tray" in sys.argv:
+            user32.MessageBoxW(None, "Daddy's Home è già in ascolto.\n"
+                               "Trovi l'icona vicino all'orologio.", "Daddy's Home", 0x40)
+    elif "--tray" in sys.argv:
+        run_tray()
     else:
         try:
             listen(debug="--debug" in sys.argv)
