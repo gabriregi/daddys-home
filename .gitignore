@@ -4,3 +4,6 @@ __pycache__/
 
 @AutomationLog.txt
 state.json
+voce.npz
+registrazioni/
+ultima_frase.wav

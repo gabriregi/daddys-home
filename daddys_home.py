@@ -1,20 +1,21 @@
 """
-Daddy's Home  -  clap clap + frase  ->  setup di lavoro automatico.
+Daddy's Home  -  battiti di mani  ->  setup di lavoro automatico.
 
-clap clap + "Daddy's home":
+2 battiti (clap clap) = "Daddy's home":
   1. Spotify: Highway to Hell (AC/DC), a schermo intero  <- parte per prima
   2. Il PC risponde "Welcome home, boss" (voce naturale Ava)
   3. Chrome: una finestra in split view nativa, Gemini a sinistra e Claude a destra
   4. Windows Terminal (schermo intero) con Claude Code
   5. Spotify ridotto a icona, la musica continua
 
-clap clap + "Daddy's leaving":
+3 battiti (clap clap clap) = "Daddy's leaving":
   musica in pausa, il PC dice "See you later, boss" e chiude Chrome e il terminale aperti da "Daddy's home".
 
 Uso:
   pythonw daddys_home.py --tray     # icona vicino all'orologio, ascolta in background
+  pythonw daddys_home.py --tray --go  # come sopra, ma lancia SUBITO "Daddy's home" (shortcut)
   python daddys_home.py             # ascolta nel terminale (Ctrl+C per uscire)
-  python daddys_home.py --debug     # come sopra + livelli audio e parole sentite
+  python daddys_home.py --debug     # come sopra + livelli audio e battiti sentiti
   python daddys_home.py --test      # lancia subito "Daddy's home", senza ascoltare
   python daddys_home.py --leave     # lancia subito "Daddy's leaving"
   python daddys_home.py --install-shortcut   # crea l'icona "Daddy's Home" sul desktop
@@ -36,7 +37,6 @@ import sounddevice as sd
 
 # ----------------------------------------------------------------- CONFIG ---
 HERE = Path(__file__).resolve().parent
-MODEL_DIR = HERE / "model"
 STATE_FILE = HERE / "state.json"      # finestre aperte da "Daddy's home"
 LOG_FILE = HERE / "daddys_home.log"   # output in modalità --tray
 ICON_FILE = HERE / "icon.ico"
@@ -57,11 +57,15 @@ GOODBYE = "See you later, boss."
 
 SAMPLE_RATE = 16000
 BLOCK = 320                 # 20 ms per blocco
-CLAP_THRESHOLD = 0.30       # picco minimo (0..1) per contare come battito
-CLAP_OVER_NOISE = 6.0       # il picco deve superare il rumore di fondo di N volte
-CLAP_REFRACTORY = 0.12      # s: ignora l'eco subito dopo un battito
-DOUBLE_MIN, DOUBLE_MAX = 0.15, 0.9   # s tra il primo e il secondo battito
-LISTEN_SECONDS = 5.0        # finestra per dire la frase dopo il clap clap
+CLAP_MIN_PEAK = 0.10        # picco minimo (0..1) di un battito
+CLAP_OVER_NOISE = 12.0      # il picco del battito deve superare il rumore di fondo (rms) di N volte
+CLAP_RISE = 3.0             # ...e partire di colpo: N volte il blocco precedente
+DECAY_BLOCKS = 4            # blocchi (20 ms l'uno) dopo il colpo per vedere se si spegne
+CLAP_DECAY = 0.35           # dopo 60-80 ms deve essere sceso sotto il 35%: voce e musica no
+CLAP_REFRACTORY = 0.15      # s: ignora l'eco subito dopo un battito
+DIAG_PEAK = 0.05            # diagnosi: colpi sopra questo picco finiscono nel log
+RECORDINGS_DIR = HERE / "registrazioni"   # audio intorno ai colpi forti (diagnosi)
+CLAP_GAP_MAX = 0.9          # s: pausa massima tra un battito e il successivo
 COOLDOWN = 20.0             # s di pausa dopo un'attivazione
 
 # ---------------------------------------------------------- WINDOWS UTILS ---
@@ -355,31 +359,129 @@ def daddys_leaving(speak=True):
     print("✅ Ciao.\n")
 
 # --------------------------------------------------------------- LISTENER ---
+class ClapCounter:
+    """Riconosce i battiti di mani e li conta.
+
+    Un battito è un suono forte, che parte di colpo e si spegne in pochi
+    centesimi di secondo: la voce e la musica durano di più e vengono scartate.
+    Per questo la decisione su un colpo arriva DECAY_BLOCKS blocchi dopo.
+    Una serie di battiti finisce quando non ne arrivano altri per CLAP_GAP_MAX s.
+    """
+
+    def __init__(self, debug=False):
+        self.debug = debug
+        self.noise = 0.005          # rumore di fondo (rms), si adatta da solo
+        self.recent = []            # rms degli ultimi ~2 s, per stimare il rumore
+        self.prev_rms = 0.005
+        self.pending = None         # (tempo, picco, rms, blocchi successivi)
+        self.claps = []             # tempi dei battiti della serie in corso
+        self.last_debug = 0.0
+        self.last_reject = 0.0
+
+    def feed(self, block, now):
+        """Elabora un blocco; restituisce il numero di battiti quando una serie
+        è finita, altrimenti None."""
+        x = block.astype(np.float32) / 32768.0
+        peak = float(np.abs(x).max())
+        rms = float(np.sqrt(np.mean(x * x)))
+
+        # 1) un colpo in attesa: si spegne in fretta? allora è un battito
+        if self.pending is not None:
+            t, p, r, after = self.pending
+            after.append(rms)
+            if len(after) >= DECAY_BLOCKS:
+                # il battito può cadere a cavallo di due blocchi: conta il più forte
+                r = max(r, after[0])
+                p = max(p, self.pending_peak2)
+                tail = float(np.mean(after[-2:]))
+                if tail < r * CLAP_DECAY:
+                    self._clap(t, p)
+                else:
+                    print(f"   (colpo scartato, non è un battito: picco {p:.2f}, "
+                          f"coda {tail / r:.0%})")
+                self.pending = None
+        # 2) nuovo colpo: forte, improvviso, sopra il rumore di fondo
+        elif (peak > CLAP_MIN_PEAK and peak > self.noise * CLAP_OVER_NOISE
+              and rms > self.prev_rms * CLAP_RISE
+              and (not self.claps or now - self.claps[-1] > CLAP_REFRACTORY)):
+            self.pending = (now, peak, rms, [])
+            self.pending_peak2 = 0.0
+        elif peak > DIAG_PEAK and now - self.last_reject > 0.3:
+            # diagnosi: un colpo forte che non è stato preso, e perché
+            why = []
+            if peak <= CLAP_MIN_PEAK:
+                why.append(f"troppo debole (picco {peak:.2f} ≤ {CLAP_MIN_PEAK})")
+            if peak <= self.noise * CLAP_OVER_NOISE:
+                why.append(f"poco sopra il rumore ({peak / self.noise:.0f}x < {CLAP_OVER_NOISE:.0f}x)")
+            if rms <= self.prev_rms * CLAP_RISE:
+                why.append(f"non improvviso (salita {rms / max(self.prev_rms, 1e-6):.1f}x < {CLAP_RISE}x)")
+            if self.claps and now - self.claps[-1] <= CLAP_REFRACTORY:
+                why.append("eco del battito precedente")
+            print(f"   (colpo ignorato, picco {peak:.2f}: {'; '.join(why)})")
+            self.last_reject = now
+        if self.pending is not None and len(self.pending[3]) == 1:
+            self.pending_peak2 = peak
+        # rumore di fondo = i blocchi più silenziosi degli ultimi 2 s
+        # (così dopo una frase o un brano torna giù subito)
+        self.recent.append(max(rms, 0.002))
+        if len(self.recent) > 100:
+            self.recent.pop(0)
+        self.noise = float(np.percentile(self.recent, 20))
+        self.prev_rms = rms
+
+        if self.debug and now - self.last_debug > 0.5:
+            print(f"   picco={peak:.2f} rumore={self.noise:.3f}")
+            self.last_debug = now
+
+        # 3) la serie è finita?
+        if self.claps and self.pending is None and now - self.claps[-1] > CLAP_GAP_MAX:
+            n, self.claps = len(self.claps), []
+            return n
+        return None
+
+    def _clap(self, t, peak):
+        if self.claps and t - self.claps[-1] > CLAP_GAP_MAX:
+            self.claps = []
+        self.claps.append(t)
+        print(f"   👏 battito {len(self.claps)} (picco {peak:.2f})")
+
+    def reset(self):
+        self.pending, self.claps = None, []
+
+
+def save_recording(blocks):
+    """Salva gli ultimi secondi di audio nella cartella registrazioni (tiene gli ultimi 15)."""
+    import wave
+    try:
+        RECORDINGS_DIR.mkdir(exist_ok=True)
+        path = RECORDINGS_DIR / f"{time.strftime('%Y%m%d-%H%M%S')}.wav"
+        with wave.open(str(path), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(SAMPLE_RATE)
+            w.writeframes(np.concatenate(blocks).tobytes())
+        for old in sorted(RECORDINGS_DIR.glob("*.wav"))[:-15]:
+            old.unlink()
+    except Exception as e:
+        print(f"   (non riesco a salvare l'audio: {e!r})")
+
+
 def listen(debug=False, stop=None, on_status=None):
-    """Ascolta il microfono finché `stop` (threading.Event) non viene impostato."""
-    from vosk import Model, KaldiRecognizer, SetLogLevel
-    SetLogLevel(-1)
-    model = Model(str(MODEL_DIR))
-    grammar = json.dumps(["daddy's home", "daddy is home", "daddy home",
-                          "daddy's leaving", "daddy is leaving", "daddy leaving",
-                          "daddy", "home", "leaving", "[unk]"])
+    """Ascolta il microfono finché `stop` (threading.Event) non viene impostato.
+    2 battiti -> Daddy's home, 3 battiti -> Daddy's leaving."""
     stop = stop or threading.Event()
     status = on_status or (lambda msg: None)
-
     audio_q = queue.Queue()
 
     def callback(indata, frames, t, st):
         audio_q.put(indata[:, 0].copy())
 
-    noise = 0.01
-    last_clap = 0.0
-    first_clap = None
-    listen_until = 0.0
+    counter = ClapCounter(debug)
     cooldown_until = 0.0
-    rec = None
-    last_debug = 0.0
-
-    print("👂 In ascolto: clap clap + \"Daddy's home\" oppure \"Daddy's leaving\"")
+    ring = []                    # ultimi 4 s di audio, per salvare i colpi forti
+    dump_at, last_dump = 0.0, 0.0
+    level_max, level_t = 0.0, time.time()
+    print("👂 In ascolto: 👏👏 = Daddy's home, 👏👏👏 = Daddy's leaving")
     status("In ascolto")
     with sd.InputStream(samplerate=SAMPLE_RATE, blocksize=BLOCK, channels=1,
                         dtype="int16", callback=callback):
@@ -391,62 +493,36 @@ def listen(debug=False, stop=None, on_status=None):
             now = time.time()
             if now < cooldown_until:
                 continue
-
-            # --- fase 2: ascolto della frase -------------------------------
-            if rec is not None:
-                if rec.AcceptWaveform(block.tobytes()):
-                    text = json.loads(rec.Result()).get("text", "")
-                else:
-                    text = json.loads(rec.PartialResult()).get("partial", "")
-                if debug and text:
-                    print(f"   sentito: {text!r}")
-                action = None
-                if "daddy" in text and "home" in text:
-                    action = daddys_home
-                elif "daddy" in text and "leaving" in text:
-                    action = daddys_leaving
-                if action:
-                    rec = None
-                    status("In esecuzione...")
-                    action()
-                    cooldown_until = time.time() + COOLDOWN
-                    with audio_q.mutex:
-                        audio_q.queue.clear()
-                    print("👂 Di nuovo in ascolto...")
-                    status("In ascolto")
-                elif now > listen_until:
-                    print("   ...niente frase, torno ad aspettare il clap clap")
-                    rec = None
-                    status("In ascolto")
+            # diagnosi: livello massimo ogni 30 s (il microfono funziona?) e
+            # audio salvato intorno a ogni colpo forte
+            peak = float(np.abs(block.astype(np.float32)).max()) / 32768.0
+            level_max = max(level_max, peak)
+            if now - level_t > 30:
+                print(f"   (microfono: picco massimo ultimi 30 s = {level_max:.2f})")
+                level_max, level_t = 0.0, now
+            ring.append(block)
+            if len(ring) > 200:
+                ring.pop(0)
+            if peak > DIAG_PEAK and not dump_at and now - last_dump > 4:
+                dump_at = now + 2.0
+            if dump_at and now >= dump_at:
+                save_recording(ring)
+                dump_at, last_dump = 0.0, now
+            n = counter.feed(block, now)
+            if n is None:
                 continue
-
-            # --- fase 1: rilevamento del doppio battito --------------------
-            x = block.astype(np.float32) / 32768.0
-            peak = float(np.abs(x).max())
-            rms = float(np.sqrt(np.mean(x * x)))
-            is_clap = (peak > CLAP_THRESHOLD and peak > noise * CLAP_OVER_NOISE
-                       and now - last_clap > CLAP_REFRACTORY)
-            if not is_clap:
-                noise = 0.995 * noise + 0.005 * max(rms, 0.002)
-
-            if debug and now - last_debug > 0.5:
-                print(f"   picco={peak:.2f} rumore={noise:.3f}")
-                last_debug = now
-
-            if is_clap:
-                last_clap = now
-                if first_clap and DOUBLE_MIN <= now - first_clap <= DOUBLE_MAX:
-                    print("👏👏 clap clap! Dimmi la frase...")
-                    status("Clap clap! Dimmi la frase...")
-                    first_clap = None
-                    rec = KaldiRecognizer(model, SAMPLE_RATE, grammar)
-                    listen_until = now + LISTEN_SECONDS
-                else:
-                    first_clap = now
-                    if debug:
-                        print(f"   👏 battito (picco {peak:.2f})")
-            elif first_clap and now - first_clap > DOUBLE_MAX:
-                first_clap = None
+            action = {2: daddys_home, 3: daddys_leaving}.get(n)
+            if not action:
+                print(f"   ({n} battiti: niente da fare, servono 2 o 3)")
+                continue
+            status("In esecuzione...")
+            action()
+            cooldown_until = time.time() + COOLDOWN
+            counter.reset()
+            with audio_q.mutex:
+                audio_q.queue.clear()
+            print("👂 Di nuovo in ascolto...")
+            status("In ascolto")
 
 # ------------------------------------------------------------------- TRAY ---
 def make_icon_image(size=64):
@@ -476,7 +552,7 @@ def single_instance():
     return ctypes.get_last_error() != 183   # ERROR_ALREADY_EXISTS
 
 
-def run_tray():
+def run_tray(go=False):
     import pystray
 
     stop = threading.Event()
@@ -507,6 +583,8 @@ def run_tray():
         pystray.MenuItem("Esci", quit_app),
     )
     threading.Thread(target=listener, daemon=True).start()
+    if go:                                  # clic sullo shortcut: parte subito
+        run_bg(daddys_home)()
     icon.run()
 
 
@@ -517,10 +595,10 @@ def install_shortcut():
     ps = ("$d = [Environment]::GetFolderPath('Desktop'); "
           "$s = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $d \"Daddy's Home.lnk\")); "
           f"$s.TargetPath = '{pythonw}'; "
-          f"$s.Arguments = '\"{Path(__file__).resolve()}\" --tray'; "
+          f"$s.Arguments = '\"{Path(__file__).resolve()}\" --tray --go'; "
           f"$s.WorkingDirectory = '{HERE}'; "
           f"$s.IconLocation = '{icon}'; "
-          "$s.Description = 'Clap clap + Daddy''s home'; "
+          "$s.Description = 'Clap clap = Daddy''s home'; "
           "$s.Save(); $s.FullName")
     out = subprocess.run(["powershell.exe", "-NoProfile", "-Command", ps],
                          capture_output=True, text=True)
@@ -543,11 +621,13 @@ if __name__ == "__main__":
         install_shortcut()
     elif not single_instance():
         print("Daddy's Home è già in ascolto (icona vicino all'orologio).")
-        if "--tray" in sys.argv:
+        if "--go" in sys.argv:              # già in ascolto: lancia comunque il setup
+            daddys_home()
+        elif "--tray" in sys.argv:
             user32.MessageBoxW(None, "Daddy's Home è già in ascolto.\n"
                                "Trovi l'icona vicino all'orologio.", "Daddy's Home", 0x40)
     elif "--tray" in sys.argv:
-        run_tray()
+        run_tray(go="--go" in sys.argv)
     else:
         try:
             listen(debug="--debug" in sys.argv)
